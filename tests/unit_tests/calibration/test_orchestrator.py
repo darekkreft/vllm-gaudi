@@ -24,9 +24,10 @@ GRANITE4 = ModelInfo(model_type="granitemoehybrid", has_chat_template=True, sour
 class FakeRunner:
     """Plays the phase children: answers detect and writes the files INC would write."""
 
-    def __init__(self, info: ModelInfo, *, write_measurements: bool = True):
+    def __init__(self, info: ModelInfo, *, write_measurements: bool = True, kv_cache: bool = True):
         self.info = info
         self.write_measurements = write_measurements
+        self.kv_cache = kv_cache
         self.calls: list[tuple[str, dict, dict]] = []
 
     def __call__(self, name, spec, env, log_path):
@@ -37,7 +38,7 @@ class FakeRunner:
         stats = Path(config["dump_stats_path"]).parent
         world = spec["model_args"]["tensor_parallel_size"]
         if name == "measure" and self.write_measurements:
-            write_measure_run(stats, world)
+            write_measure_run(stats, world, kv_cache=self.kv_cache)
         if name == "quantize":
             for rank in range(world):
                 write_rank(stats, SCALES_PREFIX, rank, world, scale_nodes(rank))
@@ -462,3 +463,46 @@ def test_bf16_attention_quantizes_and_serves_with_a_bf16_kv_cache(tmp_path, info
     default = run_calibration(args(tmp_path / "default"), FakeRunner(QWEN))
     assert default["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"
     assert "--kv-cache-dtype fp8_inc" in default["serve_command"]
+
+
+def test_measurements_without_kv_cache_modules_quantize_and_serve_with_a_bf16_kv_cache(tmp_path):
+    # --blocklist self_attn keeps the KV cache modules unpatched; an FP8 cache then fails in index_copy_.
+    runner = FakeRunner(QWEN, kv_cache=False)
+    manifest = run_calibration(args(tmp_path, blocklist=["self_attn"]), runner)
+    quantize_spec = next(spec for name, spec, _ in runner.calls if name == "quantize")
+    assert quantize_spec["model_args"]["kv_cache_dtype"] == "auto"
+    assert manifest["model_args"]["quantize"]["kv_cache_dtype"] == "auto"
+    assert "--kv-cache-dtype auto" in manifest["serve_command"]
+
+
+def test_measurements_with_kv_cache_modules_keep_the_fp8_kv_cache(tmp_path):
+    runner = FakeRunner(QWEN)
+    manifest = run_calibration(args(tmp_path, blocklist=["lm_head"]), runner)
+    quantize_spec = next(spec for name, spec, _ in runner.calls if name == "quantize")
+    assert quantize_spec["model_args"]["kv_cache_dtype"] == "fp8_inc"
+    assert "--kv-cache-dtype fp8_inc" in manifest["serve_command"]
+
+
+def test_explicit_kv_cache_dtype_wins_over_the_measurements(tmp_path):
+    manifest = run_calibration(args(tmp_path, engine_args={"kv_cache_dtype": "fp8_inc"}),
+                               FakeRunner(QWEN, kv_cache=False))
+    assert manifest["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"
+    assert "--kv-cache-dtype fp8_inc" in manifest["serve_command"]
+
+
+def test_kv_cache_dtype_follows_the_measurements_in_single_phase_runs(tmp_path):
+    measured = run_calibration(args(tmp_path, phases=("measure", )), FakeRunner(QWEN, kv_cache=False))
+    assert "--kv-cache-dtype auto" in measured["serve_command"]
+    # The quantize phase alone reads the module lists the measure phase left.
+    runner = FakeRunner(QWEN)
+    quantized = run_calibration(args(tmp_path, phases=("quantize", )), runner)
+    assert runner.calls[-1][1]["model_args"]["kv_cache_dtype"] == "auto"
+    assert "--kv-cache-dtype auto" in quantized["serve_command"]
+
+
+def test_kv_cache_dtype_keeps_the_default_without_module_lists(tmp_path):
+    run_calibration(args(tmp_path, phases=("measure", )), FakeRunner(QWEN, kv_cache=False))
+    for mod_list in (tmp_path / "my-model" / "g3").glob("*_mod_list.json"):
+        mod_list.unlink()
+    manifest = run_calibration(args(tmp_path, phases=("quantize", )), FakeRunner(QWEN))
+    assert manifest["model_args"]["quantize"]["kv_cache_dtype"] == "fp8_inc"

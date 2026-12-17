@@ -28,7 +28,7 @@ from vllm_gaudi.calibration.expand import expand_dir
 from vllm_gaudi.calibration.inc_config import resolve_configs, write_json_atomic
 from vllm_gaudi.calibration.layout import DEFAULT_OBSERVER, OutputLayout
 from vllm_gaudi.calibration.manifest import build_manifest, inventory, redact_args, redact_env
-from vllm_gaudi.calibration.measurements import SCALES, list_measurement_files
+from vllm_gaudi.calibration.measurements import SCALES, list_measurement_files, measures_kv_cache
 from vllm_gaudi.calibration.postprocess import postprocess_dir
 from vllm_gaudi.calibration.presets import ResolvedPreset, resolve_preset
 from vllm_gaudi.calibration.unify import unify_dir
@@ -242,6 +242,20 @@ def _model_args(args: CalibrationArgs, preset: ResolvedPreset, info: ModelInfo, 
                                    multi_node=args.multi_node,
                                    quantization=_quantization(info),
                                    user_engine_args=args.engine_args)
+
+
+def _unquantized_kv_cache_dtype(args: CalibrationArgs, preset: ResolvedPreset, dump: str, observer: str) -> str | None:
+    """Returns the KV cache dtype for measurements without a KV cache module, or None to keep the default.
+
+    When the blocklist covers the KV cache modules, for example with ``--blocklist self_attn``, INC leaves
+    them unpatched and inference on an FP8 KV cache fails with a dtype mismatch in ``index_copy_``. The cache
+    then keeps the model dtype. A ``kv_cache_dtype`` from the preset or ``--engine-arg`` takes precedence, and
+    so does the default when the module lists cannot be read.
+    """
+    explicit = {**preset.engine_args, **preset.quantize_engine_args, **args.engine_args}
+    if "kv_cache_dtype" in explicit or measures_kv_cache(dump, observer, args.tp) is not False:
+        return None
+    return lmeval.MEASURE_KV_CACHE_DTYPE
 
 
 def _eval_spec(args: CalibrationArgs, tasks: list[str], limit: int) -> dict[str, Any]:
@@ -482,6 +496,16 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
                                                              observer=observer,
                                                              dump_name=dump_name)
 
+    # The measurements exist only now, so a dry run cannot show this.
+    unquantized_kv_cache = _unquantized_kv_cache_dtype(args, preset, dump, observer)
+    if unquantized_kv_cache is not None:
+        logger.info(
+            "The measurements hold no KV cache module, so the quantize phase and the serve command use "
+            "kv_cache_dtype=%s", unquantized_kv_cache)
+        if "quantize" in model_args:
+            model_args["quantize"]["kv_cache_dtype"] = unquantized_kv_cache
+            manifest_fields["model_args"] = redact_args(model_args)
+
     if "quantize" in args.phases:
         evaluation = None
         if args.quantize_eval == "smoke":
@@ -508,7 +532,7 @@ def run_calibration(args: CalibrationArgs, runner: PhaseRunner = subprocess_runn
         manifest_fields["expand"] = {"world": args.expand_to_ep, "files": [p.name for p in written]}
         serve_world = args.expand_to_ep
 
-    kv_cache_dtype = str(_model_args(args, preset, info, "quantize")["kv_cache_dtype"])
+    kv_cache_dtype = unquantized_kv_cache or str(_model_args(args, preset, info, "quantize")["kv_cache_dtype"])
     manifest_fields["serve_command"] = serve_command(args,
                                                      layout,
                                                      serve_world,

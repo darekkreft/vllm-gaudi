@@ -26,6 +26,8 @@ from vllm_gaudi.calibration.layout import DEFAULT_OBSERVER
 MEASURE = "measure"
 SCALES = "scales"
 MOD_LIST = "mod_list"
+# Name suffixes of the KV cache modules of the HPU attention backends.
+KV_CACHE_SUFFIXES = (".k_cache", ".v_cache", ".latent_cache_k")
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +144,32 @@ def remove_scales(directory: str | os.PathLike[str],
 def load_json(path: str | os.PathLike[str]) -> dict[str, Any]:
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def measures_kv_cache(dump: str, observer: str, world: int) -> bool | None:
+    """Returns whether the MEASURE phase observed a KV cache module, read from the ``*_mod_list.json`` files.
+
+    INC stores FP8 keys and values through the KV cache modules it patches, and QUANTIZE can patch only
+    modules that MEASURE observed.
+
+    Args:
+        dump: The ``dump_stats_path`` of the run.
+        observer: INC observer name used in the file names.
+        world: World size of the measurement run.
+
+    Returns:
+        None when a module list of the run is missing or is not a list of names.
+    """
+    for rank in range(world):
+        try:
+            modules = load_json(f"{dump}_hooks_{observer}_{rank}_{world}_mod_list.json")
+        except (OSError, ValueError):
+            return None
+        if not isinstance(modules, list):
+            return None
+        if any(str(name).endswith(KV_CACHE_SUFFIXES) for name in modules):
+            return True
+    return False
 
 
 def _nodes_to_arrays(nodes: dict[str, Any]) -> dict[str, Any]:
